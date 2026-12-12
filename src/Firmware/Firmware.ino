@@ -10,6 +10,28 @@
     - Adafruit GFX Library
     - HX711 Arduino Library (bogde)
     - XPT2046_Touchscreen (Paul Stoffregen)
+    - ArduinoJson v7 (Benoit Blanchon)      <- baru, untuk Firebase
+  (WiFi, HTTPClient, WiFiClientSecure sudah bawaan board ESP32)
+
+  FIREBASE (Realtime Database lewat REST, sama dengan simulasi_esp32.py)
+  ------------------------------------------------------------
+  Isi WIFI_SSID, WIFI_PASS, FB_API_KEY di bagian KONFIGURASI di bawah.
+  Login memakai akun esp32.device@dryer-iot.com.
+  Sensor dibaca & dicetak ke Serial tiap 1 detik. Pembacaan itu dirata-rata,
+  lalu rata-ratanya dikirim ke Firebase tiap 15 detik.
+  Dua task terpisah di core 0 (layar & sensor tidak terhenti):
+   AKTUATOR, tiap 2 detik (relay cepat tanggap):
+    GET  active_session                  -> sesi yang sedang berjalan
+    GET  sessions/<sid>                  -> status "run", target_weight_g
+    GET  commands/esp32_1                -> mode manual: heater/fan/motor
+   DATA, tiap 15 detik:
+    PUT  readings/<sid>/<epoch>          -> temp_1..3, rh_1..3, weight_g, rpm,
+                                            soil_mv, soil_pct, status aktuator
+    PUT  device_status/esp32_1           -> online, last_seen, weight_g, moisture_pct
+    PUT  events/<sid>/<epoch>_oh / _dn   -> overheat / done
+  Saat sesi "run": data masuk ke readings/<sid>. Tanpa sesi (tidak perlu
+  tekan start): data tetap masuk ke readings/LIVE. Event & relay hanya
+  aktif saat sesi berjalan.
   ============================================================
 
   WIRING
@@ -33,6 +55,10 @@
     Load cell : Merah -> E+ | Hitam -> E- | Putih -> A- | Hijau -> A+
     HX711     : VCC -> 3V3 | GND -> GND | DT -> GPIO15 | SCK -> GPIO16
 
+  Katup tabung gabah
+    Servo 360 : Sinyal -> GPIO42 | VCC -> 5V catu terpisah | GND -> GND bersama
+    Limit sw  : NO -> GPIO39 | COM -> GND (boleh dijumper dengan GND servo)
+
   Speed Sensor (modul 3 pin: VCC, GND, OUT)
     VCC -> 3V3 | GND -> GND | OUT -> GPIO21
     PENTING: GPIO ESP32-S3 maksimal 3.3V. Coba beri daya 3V3 dulu.
@@ -48,7 +74,7 @@
   PERINTAH SERIAL (line ending "Newline")
     Load cell : t = tare | k500 = kalibrasi dgn beban 500 g
                 f2150.5 = isi faktor manual | r = reset faktor
-    Gabah     : sk = simpan KERING | sb = simpan BASAH | sr = reset
+    Gabah     : kalibrasi tetap di kode (KAL_MV_1/2, KAL_KA_1/2)
     Touch     : touch = kalibrasi touch | coret = tes coret layar
     RPM drum  : pmulai = mulai hitung pulsa
                 p10    = selesai, drum sudah berputar 10 kali
@@ -74,6 +100,19 @@
 #include <Adafruit_ILI9341.h>
 #include <HX711.h>
 #include <XPT2046_Touchscreen.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+
+// ---------------- KONFIGURASI WIFI & FIREBASE (isi sebelum upload) ----------------
+#define WIFI_SSID   "NAMA_WIFI"
+#define WIFI_PASS   "PASSWORD_WIFI"
+#define FB_API_KEY  "ISI_API_KEY"   // Firebase Console > Project settings > Web API Key
+#define FB_DB_URL   "https://smart-grain-dry-default-rtdb.asia-southeast1.firebasedatabase.app"
+#define FB_EMAIL    "esp32.device@dryer-iot.com"
+#define FB_PASSWORD "ISI_PASSWORD_ESP32"
 
 // ---------------- PIN TFT ----------------
 const int TFT_CS   = 10;
@@ -107,11 +146,11 @@ const uint16_t C_GAGAL  = ILI9341_RED;
 // ---------------- SENSOR GABAH ----------------
 const int PIN_SOIL        = 5;     // ADC1_CH4
 const int JUMLAH_SAMPEL   = 50;
-const int SELISIH_MINIMUM = 200;   // mV
 
-Preferences prefsSoil;
-int keringMV = 0;
-int basahMV  = 0;
+// Kalibrasi terhadap moisture meter (2 titik, garis lurus). Hasil = kadar air (KA) %.
+const float KAL_MV_1 = 2260.0f, KAL_KA_1 = 14.0f;
+const float KAL_MV_2 = 2165.0f, KAL_KA_2 = 19.0f;
+const float KA_MAKS  = 40.0f;      // batas atas tampilan
 
 // ---------------- SHT31 ----------------
 const uint8_t SHT31_ADDR = 0x44;
@@ -179,8 +218,29 @@ struct DataBaca {
 };
 DataBaca data;
 
+// Tipe untuk pengiriman Firebase. Harus di atas semua fungsi: Arduino IDE membuat
+// prototipe fungsi otomatis di bagian atas file, jadi tipenya harus sudah dikenal.
+struct Snapshot {
+  bool          ada;
+  unsigned long nomor;
+  unsigned long ms;
+  DataBaca      d;
+  bool          hx;
+  bool          heater, fan, motor, overheat;
+};
+// Penampung rata-rata: dibaca tiap 1 detik (loop), dikirim tiap 15 detik (task cloud)
+struct Akum {
+  int           n;
+  unsigned long nomor, ms;
+  float         sT[3], sH[3];
+  int           nSHT[3];
+  float         sMV, sSoil, sBerat, sRpm;
+  int           nSoil, nBerat;
+  bool          hx, heater, fan, motor, overheat;   // overheat = pernah terjadi di jendela ini
+};
+
 // ---------------- WAKTU ----------------
-const unsigned long INTERVAL_MS = 2000;
+const unsigned long INTERVAL_MS = 1000;   // baca sensor, LCD, Serial tiap 1 detik
 unsigned long waktuTerakhir = 0;
 unsigned long nomorBaca = 0;
 
@@ -242,34 +302,65 @@ bool kedip = false;
 // ============================================================
 //  SENSOR GABAH
 // ============================================================
+// Filter 1: MEDIAN dari 50 sampel (buang lonjakan noise motor)
 int bacaMilivolt() {
-  long total = 0;
+  int s[JUMLAH_SAMPEL];
   for (int i = 0; i < JUMLAH_SAMPEL; i++) {
-    total += analogReadMilliVolts(PIN_SOIL);
+    s[i] = analogReadMilliVolts(PIN_SOIL);
     delay(10);
   }
-  return total / JUMLAH_SAMPEL;
+  for (int i = 1; i < JUMLAH_SAMPEL; i++) {          // insertion sort
+    int v = s[i], j = i - 1;
+    while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = v;
+  }
+  return s[JUMLAH_SAMPEL / 2];
 }
 
-bool kalibrasiValid() {
-  return basahMV > 0 && (keringMV - basahMV) >= SELISIH_MINIMUM;
+// Filter 2: PERSENTIL dari jendela 10 detik. Gabah yang berguncang menimbulkan celah
+// udara sehingga sensor tampak lebih KERING (mV naik). Nilai yang paling basah
+// (mV rendah) lebih mewakili kenyataan, jadi diambil persentil ke-20 dari bawah.
+const int SOIL_JENDELA   = 10;   // jumlah pembacaan (1 detik per pembacaan)
+const int SOIL_PERSENTIL = 20;   // 0 = paling basah, 50 = median
+int soilRiwayat[SOIL_JENDELA];
+int soilJumlah = 0, soilIdx = 0;
+
+int saringSoil(int mvBaru) {
+  soilRiwayat[soilIdx] = mvBaru;
+  soilIdx = (soilIdx + 1) % SOIL_JENDELA;
+  if (soilJumlah < SOIL_JENDELA) soilJumlah++;
+
+  int s[SOIL_JENDELA];
+  for (int i = 0; i < soilJumlah; i++) s[i] = soilRiwayat[i];
+  for (int i = 1; i < soilJumlah; i++) {
+    int v = s[i], j = i - 1;
+    while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = v;
+  }
+  return s[(soilJumlah - 1) * SOIL_PERSENTIL / 100];
 }
 
-const char* statusGabah(float persen) {
-  if (persen < 30) return "KERING";
-  if (persen < 70) return "LEMBAP";
+float hitungKA(int mv) {
+  float ka = KAL_KA_1 + (mv - KAL_MV_1) * (KAL_KA_2 - KAL_KA_1) / (KAL_MV_2 - KAL_MV_1);
+  return constrain(ka, 0.0f, KA_MAKS);
+}
+
+// Batas status dalam KA %: target pengeringan 14 %
+const char* statusGabah(float ka) {
+  if (ka <= 14.0f) return "KERING";
+  if (ka <= 18.0f) return "LEMBAP";
   return "BASAH";
 }
 
-uint16_t warnaStatus(float persen) {
-  if (persen < 30) return ILI9341_ORANGE;
-  if (persen < 70) return ILI9341_GREEN;
+uint16_t warnaStatus(float ka) {
+  if (ka <= 14.0f) return ILI9341_ORANGE;
+  if (ka <= 18.0f) return ILI9341_GREEN;
   return ILI9341_CYAN;
 }
 
 void infoGabah() {
-  Serial.printf(">> Gabah  : Kering %d mV | Basah %d mV | %s\n",
-                keringMV, basahMV, kalibrasiValid() ? "VALID" : "BELUM VALID");
+  Serial.printf(">> Gabah  : %.0f mV = %.1f %% | %.0f mV = %.1f %%\n",
+                KAL_MV_1, KAL_KA_1, KAL_MV_2, KAL_KA_2);
 }
 
 
@@ -503,6 +594,90 @@ void setupTimbangan() {
 
 
 // ============================================================
+//  KATUP TABUNG GABAH (servo 360 derajat + limit switch)
+//  BUKA  : putar berlawanan jarum jam selama 500 ms, lalu mati
+//  TUTUP : putar searah jarum jam sampai limit switch tertekan
+// ============================================================
+const int PIN_SERVO = 42;
+const int PIN_LIMIT = 39;        // switch: COM -> GND, NO -> GPIO39 (tertekan = LOW)
+const int US_CW  = 1300;         // searah jarum jam (TUTUP). Terbalik? tukar dengan US_CCW
+const int US_CCW = 1700;         // berlawanan jarum jam (BUKA)
+const unsigned long LAMA_BUKA_MS   = 500;
+const unsigned long BATAS_TUTUP_MS = 3000;   // pengaman bila limit switch tak pernah tertekan
+
+volatile int perintahKatup = 0;  // 1 = buka, 2 = tutup, 3 = stop
+
+// us = lebar pulsa servo; 0 = tanpa pulsa (servo mati)
+void putarServo(int us) {
+  ledcWrite(PIN_SERVO, (uint32_t)us * 16383 / 20000);
+}
+
+// Task sendiri supaya limit switch tetap dicek tiap 10 ms walau sensor sedang dibaca
+void katupTask(void*) {
+  int gerak = 0;     // 0 = diam, 1 = membuka, 2 = menutup
+  int posisi = 0;    // 0 = tidak diketahui, 1 = terbuka, 2 = tertutup
+  int hitungKena = 0;
+  unsigned long mulai = 0;
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    if (digitalRead(PIN_LIMIT) == LOW) { if (hitungKena < 2) hitungKena++; }
+    else hitungKena = 0;
+    bool kena = hitungKena >= 2;      // peredam getar switch (2 x 10 ms)
+
+    int p = perintahKatup;
+    if (p != 0) {
+      perintahKatup = 0;
+      if (p == 1) {
+        if (posisi == 1) Serial.println(">> Katup sudah terbuka.");
+        else {
+          putarServo(US_CCW);
+          gerak = 1; posisi = 0; mulai = millis();
+          Serial.println(">> Katup membuka...");
+        }
+      } else if (p == 2) {
+        if (kena) { putarServo(0); gerak = 0; posisi = 2; Serial.println(">> Katup sudah tertutup."); }
+        else {
+          putarServo(US_CW);
+          gerak = 2; posisi = 0; mulai = millis();
+          Serial.println(">> Katup menutup...");
+        }
+      } else {
+        putarServo(0);
+        gerak = 0; posisi = 0;
+        Serial.println(">> Katup dihentikan.");
+      }
+    }
+
+    if (gerak == 1 && millis() - mulai >= LAMA_BUKA_MS) {
+      putarServo(0);
+      gerak = 0; posisi = 1;
+      Serial.println(">> Katup TERBUKA.");
+    } else if (gerak == 2 && kena) {
+      putarServo(0);
+      gerak = 0; posisi = 2;
+      Serial.println(">> Katup TERTUTUP (limit switch).");
+    } else if (gerak == 2 && millis() - mulai >= BATAS_TUTUP_MS) {
+      putarServo(0);
+      gerak = 0;
+      Serial.println(">> Limit switch tidak tertekan, servo dimatikan. Cek switch & arah putar.");
+    }
+
+    if (gerak == 0 && kena) posisi = 2;
+  }
+}
+
+void setupKatup() {
+  pinMode(PIN_LIMIT, INPUT_PULLUP);
+  ledcAttach(PIN_SERVO, 50, 14);   // 50 Hz, resolusi 14 bit
+  putarServo(0);
+  xTaskCreatePinnedToCore(katupTask, "katup", 4096, NULL, 3, NULL, 1);
+  Serial.printf("Katup: servo GPIO%d, limit switch GPIO%d\n", PIN_SERVO, PIN_LIMIT);
+}
+
+
+// ============================================================
 //  PERINTAH SERIAL
 // ============================================================
 void bantuan() {
@@ -511,11 +686,11 @@ void bantuan() {
   Serial.println("            k<gram>  = kalibrasi, contoh k500");
   Serial.println("            f<nilai> = faktor manual, contoh f2150.5");
   Serial.println("            r        = reset faktor ke nilai awal");
-  Serial.println("Gabah     : sk = simpan KERING | sb = simpan BASAH | sr = reset");
   Serial.println("Touch     : touch = kalibrasi | coret = tes coret layar");
   Serial.println("RPM drum  : pmulai = mulai hitung | p10 = selesai setelah 10 putaran");
   Serial.println("            pp82.5 = isi manual | preset = reset");
   Serial.println("            (atau tahan layar 2 detik untuk MENU)");
+  Serial.println("Katup     : buka | tutup | stop");
   Serial.println("Umum      : i  = info semua kalibrasi");
   Serial.println("========================================\n");
 }
@@ -532,6 +707,11 @@ void prosesSerial() {
   s.trim();
   s.toLowerCase();
   if (s.length() == 0) return;
+
+  // --- Katup tabung gabah (harus di atas perintah satu huruf 't' = tare) ---
+  if (s == "buka")  { perintahKatup = 1; return; }
+  if (s == "tutup") { perintahKatup = 2; return; }
+  if (s == "stop")  { perintahKatup = 3; return; }
 
   // --- Perintah kalibrasi RPM drum ---
   if (s == "pmulai") { mulaiKalRPM(); return; }
@@ -554,29 +734,6 @@ void prosesSerial() {
   if (s == "coret") {
     if (tc.ok) bukaTesCoret();
     else Serial.println(">> Kalibrasi touch dulu (ketik touch).");
-    return;
-  }
-
-  // --- Perintah sensor gabah (awalan s) ---
-  if (s == "sk") {
-    Serial.println(">> Mengukur nilai KERING gabah...");
-    keringMV = bacaMilivolt();
-    prefsSoil.putInt("kering", keringMV);
-    infoGabah();
-    return;
-  }
-  if (s == "sb") {
-    Serial.println(">> Mengukur nilai BASAH gabah...");
-    basahMV = bacaMilivolt();
-    prefsSoil.putInt("basah", basahMV);
-    infoGabah();
-    return;
-  }
-  if (s == "sr") {
-    prefsSoil.clear();
-    keringMV = 0;
-    basahMV  = 0;
-    Serial.println(">> Kalibrasi gabah dihapus.");
     return;
   }
 
@@ -608,6 +765,7 @@ void prosesSerial() {
       infoTimbangan();
       infoTouch();
       infoSpeed();
+      infoCloud();
       break;
     default:
       bantuan();
@@ -616,15 +774,448 @@ void prosesSerial() {
 
 
 // ============================================================
+//  FIREBASE (REST) + AKTUATOR
+// ============================================================
+const char*         DEVICE_ID   = "esp32_1";
+const unsigned long CLOUD_MS    = 15000;     // jeda kirim data sensor ke Firebase (15 detik)
+const unsigned long AKT_MS      = 2000;      // jeda baca sesi & perintah aktuator (2 detik)
+const unsigned long TOKEN_MS    = 3000000UL; // login ulang tiap 50 menit (token berlaku 60)
+const float         SUHU_BAHAYA = 60.0f;     // pemanas dimatikan di atas ini
+const float         SUHU_AMAN   = 55.0f;     // pemanas boleh hidup lagi di bawah ini
+
+// Pin relay (isi nomor GPIO bila sudah dipasang; -1 = tidak ada relay).
+const int  RELAY_HEATER = 40;
+const int  RELAY_FAN    = 41;
+const int  RELAY_MOTOR  = -1;
+const bool RELAY_ACTIVE_LOW = true;   // modul relay menyala saat pin LOW (relay ini nyala saat pin = LOW)
+
+enum CloudState : uint8_t { CL_WIFI, CL_AUTH, CL_NOSESI, CL_KIRIM, CL_ERR };
+volatile CloudState cloudState = CL_WIFI;
+
+// Dua task terpisah, masing-masing punya koneksi sendiri:
+//   aktuatorTask : tiap AKT_MS    -> sesi + perintah dashboard -> relay (cepat)
+//   dataTask     : tiap CLOUD_MS  -> kirim rata-rata sensor     (lambat)
+WiFiClientSecure clientAuth, clientAkt, clientData;
+SemaphoreHandle_t mutexCloud = NULL;   // melindungi idToken dan sidAktif
+String        idToken;
+String        sidAktif;
+unsigned long tokenSejak = 0;
+bool          ntpMulai   = false;
+volatile float targetGram = 0;
+volatile bool  errData = false;        // kirim data terakhir gagal
+
+// Dibagikan antara task cloud (core 0) dan loop() (core 1)
+volatile bool sesiAktif = false;   // sesi berstatus "run"
+volatile bool cmdManual = false;
+volatile bool cmdHeater = true, cmdFan = true, cmdMotor = true;
+bool overheat = false;             // terkunci sampai suhu < SUHU_AMAN
+bool aktHeater = false, aktFan = false, aktMotor = false;
+volatile unsigned long cloudOkMs = 0;                 // waktu siklus cloud sukses terakhir
+const unsigned long CLOUD_TIMEOUT_MS = 30000;   // pemanas mati bila 30 detik tanpa balasan Firebase
+
+Akum ak = {};
+portMUX_TYPE muxSnap = portMUX_INITIALIZER_UNLOCKED;
+
+void tulisRelay(int pin, bool on) {
+  if (pin >= 0) digitalWrite(pin, (on != RELAY_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+// Heater/fan/motor: auto = semua hidup selama sesi jalan, manual = ikut commands.
+// Pemanas selalu dimatikan bila terlalu panas atau tidak ada SHT31 yang terbaca.
+void terapkanAktuator() {
+  bool run = sesiAktif;
+  bool man = cmdManual;
+  // Pemanas mati juga bila Firebase tidak merespons > 30 detik (perintah dashboard tak bisa dipantau)
+  bool cloudHidup = (millis() - cloudOkMs) < CLOUD_TIMEOUT_MS;
+  aktHeater = run && (man ? cmdHeater : true) && !overheat && data.jumlahOK > 0 && cloudHidup;
+  aktFan    = run && (man ? cmdFan    : true);
+  aktMotor  = run && (man ? cmdMotor  : true);
+  tulisRelay(RELAY_HEATER, aktHeater);
+  tulisRelay(RELAY_FAN,    aktFan);
+  tulisRelay(RELAY_MOTOR,  aktMotor);
+}
+
+// Dipanggil tiap pembacaan (1 detik): tambahkan ke penampung rata-rata
+void publishSnapshot() {
+  portENTER_CRITICAL(&muxSnap);
+  ak.n++;
+  ak.nomor = nomorBaca;
+  ak.ms = millis();
+  for (int i = 0; i < 3; i++) {
+    if (data.shtOK[i]) { ak.sT[i] += data.suhu[i]; ak.sH[i] += data.hum[i]; ak.nSHT[i]++; }
+  }
+  ak.sMV += data.soilMV;
+  if (data.soilValid) { ak.sSoil += data.soilPersen; ak.nSoil++; }
+  if (hxOK) { ak.sBerat += data.berat; ak.nBerat++; }
+  ak.sRpm += data.rpm;
+  ak.hx = hxOK;
+  ak.heater = aktHeater;
+  ak.fan = aktFan;
+  ak.motor = aktMotor;
+  if (overheat) ak.overheat = true;
+  portEXIT_CRITICAL(&muxSnap);
+}
+
+// Hitung rata-rata jendela saat ini (tanpa mengosongkan; kosongkan setelah kirim sukses)
+bool hitungRataRata(Snapshot& s) {
+  Akum a;
+  portENTER_CRITICAL(&muxSnap);
+  a = ak;
+  portEXIT_CRITICAL(&muxSnap);
+  if (a.n == 0 || millis() - a.ms > 20000) return false;
+
+  s.ada = true;
+  s.nomor = a.nomor;
+  s.ms = a.ms;
+  DataBaca& d = s.d;
+  d = DataBaca();
+  for (int i = 0; i < 3; i++) {
+    d.shtOK[i] = a.nSHT[i] > 0;
+    if (d.shtOK[i]) { d.suhu[i] = a.sT[i] / a.nSHT[i]; d.hum[i] = a.sH[i] / a.nSHT[i]; }
+  }
+  d.soilMV    = (int)(a.sMV / a.n);
+  d.soilValid = a.nSoil > 0;
+  if (d.soilValid) d.soilPersen = a.sSoil / a.nSoil;
+  d.berat = a.nBerat > 0 ? a.sBerat / a.nBerat : 0;
+  d.rpm   = a.sRpm / a.n;
+  s.hx = a.hx && a.nBerat > 0;
+  s.heater = a.heater;
+  s.fan = a.fan;
+  s.motor = a.motor;
+  s.overheat = a.overheat;
+  return true;
+}
+
+void kosongkanRataRata() {
+  Akum kosong = {};
+  portENTER_CRITICAL(&muxSnap);
+  ak = kosong;
+  portEXIT_CRITICAL(&muxSnap);
+}
+
+double r1(float v) { return round(v * 10.0) / 10.0; }
+
+// ---- Pembagian akses data bersama antar task ----
+String ambilToken() {
+  String t;
+  xSemaphoreTake(mutexCloud, portMAX_DELAY);
+  t = idToken;
+  xSemaphoreGive(mutexCloud);
+  return t;
+}
+
+void setToken(const String& t) {
+  xSemaphoreTake(mutexCloud, portMAX_DELAY);
+  idToken = t;
+  xSemaphoreGive(mutexCloud);
+}
+
+String ambilSid() {
+  String t;
+  xSemaphoreTake(mutexCloud, portMAX_DELAY);
+  t = sidAktif;
+  xSemaphoreGive(mutexCloud);
+  return t;
+}
+
+void setSid(const String& t) {
+  xSemaphoreTake(mutexCloud, portMAX_DELAY);
+  sidAktif = t;
+  xSemaphoreGive(mutexCloud);
+}
+
+bool fbLogin() {
+  HTTPClient http;
+  String url = String("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=") + FB_API_KEY;
+  if (!http.begin(clientAuth, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(10000);
+
+  JsonDocument req;
+  req["email"] = FB_EMAIL;
+  req["password"] = FB_PASSWORD;
+  req["returnSecureToken"] = true;
+  String body;
+  serializeJson(req, body);
+
+  int code = http.POST(body);
+  bool ok = false;
+  if (code == 200) {
+    JsonDocument res;
+    if (!deserializeJson(res, http.getString())) {
+      String t = res["idToken"].as<String>();
+      setToken(t);
+      ok = t.length() > 0;
+    }
+  } else {
+    Serial.printf("[cloud] login gagal (HTTP %d), cek FB_API_KEY / email / password\n", code);
+  }
+  http.end();
+  tokenSejak = millis();
+  return ok;
+}
+
+// Tiap task memakai koneksi (client) sendiri supaya tidak saling mengganggu
+int fbRequest(WiFiClientSecure& cl, const char* method, const String& path, const String& body, String* out) {
+  String token = ambilToken();
+  if (token.length() == 0) return -2;
+  HTTPClient http;
+  String url = String(FB_DB_URL) + "/" + path + ".json?auth=" + token;
+  if (!http.begin(cl, url)) return -1;
+  http.setReuse(true);
+  http.setTimeout(8000);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.sendRequest(method, body);
+  if (code > 0 && out) *out = http.getString();
+  http.end();
+  return code;
+}
+
+bool fbOK(int code, const char* path) {
+  if (code >= 200 && code < 300) return true;
+  if (code == 401) setToken("");   // token ditolak -> login ulang
+  Serial.printf("[cloud] %s gagal (HTTP %d)%s\n", path, code,
+                code == 403 ? " - ditolak aturan database" : "");
+  cloudState = CL_ERR;
+  return false;
+}
+
+// ============================================================
+//  TASK AKTUATOR (cepat, tiap 2 detik): sesi + perintah dashboard
+// ============================================================
+void aktuatorCycle() {
+  String out;
+  JsonDocument doc;
+
+  if (!fbOK(fbRequest(clientAkt, "GET", "active_session", "", &out), "active_session")) return;
+  deserializeJson(doc, out);
+  String sid = doc.is<const char*>() ? doc.as<String>() : String("");
+
+  bool  run = false;
+  float target = 0;
+  if (sid.length()) {
+    if (!fbOK(fbRequest(clientAkt, "GET", "sessions/" + sid, "", &out), "sessions")) return;
+    JsonDocument m;
+    deserializeJson(m, out);
+    run    = m["status"] == "run";
+    target = m["target_weight_g"] | 0.0f;
+  }
+
+  // Perintah selalu dibaca: katup dipakai mengisi gabah sebelum sesi dimulai
+  if (!fbOK(fbRequest(clientAkt, "GET", String("commands/") + DEVICE_ID, "", &out), "commands")) return;
+  JsonDocument c;
+  deserializeJson(c, out);
+
+  // commands/esp32_1/valve: true = buka, false = tutup (hanya saat nilainya berubah)
+  static int valveLalu = -1;
+  int valve = (c["valve"] | false) ? 1 : 0;
+  if (valveLalu != -1 && valve != valveLalu) perintahKatup = valve ? 1 : 2;
+  valveLalu = valve;
+
+  if (run) {
+    cmdManual = c["mode"] == "manual";
+    cmdHeater = c["heater"] | true;
+    cmdFan    = c["fan"] | true;
+    cmdMotor  = c["motor"] | true;
+  } else {
+    cmdManual = false;
+    cmdHeater = cmdFan = cmdMotor = true;
+  }
+
+  setSid(sid);
+  targetGram = target;
+  sesiAktif = run;   // paling akhir: relay baru bergerak setelah perintahnya terbaca
+
+  cloudOkMs = millis();
+  if (!errData) cloudState = CL_KIRIM;
+}
+
+void aktuatorTask(void*) {
+  unsigned long terakhir = 0;
+  for (;;) {
+    vTaskDelay(100 / portTICK_PERIOD_MS);
+
+    if (WiFi.status() != WL_CONNECTED) { cloudState = CL_WIFI; continue; }
+
+    if (!ntpMulai) {
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      ntpMulai = true;
+    }
+    if (time(nullptr) < 1700000000) { cloudState = CL_WIFI; continue; }   // jam belum sinkron
+
+    // Task ini yang mengurus login (token dipakai juga oleh task data)
+    if (ambilToken().length() == 0 || millis() - tokenSejak > TOKEN_MS) {
+      cloudState = CL_AUTH;
+      if (!fbLogin()) {
+        cloudState = CL_ERR;
+        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        continue;
+      }
+    }
+
+    if (millis() - terakhir < AKT_MS) continue;
+    terakhir = millis();
+    aktuatorCycle();
+  }
+}
+
+// ============================================================
+//  TASK DATA (lambat, tiap 15 detik): kirim rata-rata sensor
+// ============================================================
+unsigned long nomorTerkirim = 0;
+String        sidDataLalu;
+bool          overheatTerkirim = false;
+int           hitungSelesai = 0;
+
+bool dataCycle() {
+  time_t now = time(nullptr);
+  String sid = ambilSid();
+  bool   run = sesiAktif && sid.length();
+  float  target = targetGram;
+
+  if (sid != sidDataLalu) {
+    sidDataLalu = sid;
+    nomorTerkirim = 0;
+    overheatTerkirim = false;
+    hitungSelesai = 0;
+  }
+
+  Snapshot s = {};
+  bool segar = hitungRataRata(s);   // rata-rata semua pembacaan sejak kirim terakhir
+
+  JsonDocument ds;
+  ds["online"] = true;
+  ds["last_seen"] = (long)now;
+
+  // Tanpa sesi berjalan, data tetap dikirim ke readings/LIVE (tidak perlu tekan start)
+  String sidKirim = run ? sid : String("LIVE");
+  if (segar) {
+    DataBaca& d = s.d;
+    JsonDocument r;
+    bool shtGagal = false;
+    for (int i = 0; i < 3; i++) {
+      char kt[8], kh[8];
+      snprintf(kt, sizeof(kt), "temp_%d", i + 1);
+      snprintf(kh, sizeof(kh), "rh_%d", i + 1);
+      if (d.shtOK[i]) { r[kt] = r1(d.suhu[i]); r[kh] = r1(d.hum[i]); }
+      else shtGagal = true;
+    }
+    if (s.hx) r["weight_g"] = r1(d.berat);
+    r["rpm"]      = r1(d.rpm);
+    r["soil_mv"]  = d.soilMV;
+    if (d.soilValid) r["soil_pct"] = r1(d.soilPersen);
+    r["heater_on"] = s.heater;
+    r["fan_on"]    = s.fan;
+    r["motor_on"]  = s.motor;
+    r["sensor_status"] = shtGagal ? "SHT_FAIL" : (!s.hx ? "HX_FAIL" : "OK");
+
+    String body;
+    serializeJson(r, body);
+    if (!fbOK(fbRequest(clientData, "PUT", "readings/" + sidKirim + "/" + String((long)now), body, nullptr), "readings")) return false;
+    nomorTerkirim = s.nomor;
+    kosongkanRataRata();   // jendela rata-rata berikutnya mulai dari nol
+
+    if (s.hx) ds["weight_g"] = r1(d.berat);
+    if (d.soilValid) ds["moisture_pct"] = r1(d.soilPersen);
+
+    // Event overheat (sekali per kejadian)
+    if (run && s.overheat && !overheatTerkirim) {
+      float tmax = -100;
+      for (int i = 0; i < 3; i++) if (d.shtOK[i] && d.suhu[i] > tmax) tmax = d.suhu[i];
+      JsonDocument e;
+      e["ts"] = (long)now;
+      e["type"] = "overheat";
+      e["temp_c"] = r1(tmax);
+      String eb;
+      serializeJson(e, eb);
+      fbRequest(clientData, "PUT", "events/" + sid + "/" + String((long)now) + "_oh", eb, nullptr);
+    }
+    overheatTerkirim = s.overheat;
+
+    // Berat target tercapai (3 pembacaan berturut-turut agar tidak terkecoh noise)
+    if (run && s.hx && target > 0 && d.berat > 1 && d.berat <= target) hitungSelesai++;
+    else hitungSelesai = 0;
+    if (hitungSelesai >= 3) {
+      fbRequest(clientData, "PUT", "events/" + sid + "/" + String((long)now) + "_dn",
+                String("{\"ts\":") + String((long)now) + ",\"type\":\"done\"}", nullptr);
+      fbRequest(clientData, "PUT", "sessions/" + sid + "/end_time", String((long)now), nullptr);
+      fbRequest(clientData, "PUT", "sessions/" + sid + "/status", "\"done\"", nullptr);
+      Serial.println("[cloud] Berat target tercapai. Sesi ditandai selesai.");
+      sesiAktif = false;
+    }
+  }
+
+  // Status perangkat (juga berfungsi sebagai tanda online)
+  String db;
+  serializeJson(ds, db);
+  return fbOK(fbRequest(clientData, "PUT", String("device_status/") + DEVICE_ID, db, nullptr), "device_status");
+}
+
+void dataTask(void*) {
+  unsigned long terakhir = 0;
+  for (;;) {
+    vTaskDelay(100 / portTICK_PERIOD_MS);
+
+    if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1700000000) continue;
+    if (ambilToken().length() == 0) continue;   // menunggu login dari task aktuator
+
+    if (millis() - terakhir < CLOUD_MS) continue;
+    terakhir = millis();
+
+    bool ok = dataCycle();
+    errData = !ok;
+    if (ok) cloudState = CL_KIRIM;
+  }
+}
+
+void setupCloud() {
+  mutexCloud = xSemaphoreCreateMutex();
+
+  int pins[3] = { RELAY_HEATER, RELAY_FAN, RELAY_MOTOR };
+  for (int i = 0; i < 3; i++) {
+    if (pins[i] >= 0) { pinMode(pins[i], OUTPUT); tulisRelay(pins[i], false); }
+  }
+
+  clientAuth.setInsecure();   // tanpa verifikasi sertifikat; cukup untuk proyek kuliah
+  clientAkt.setInsecure();
+  clientData.setInsecure();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("WiFi: menyambung ke \"%s\" (di latar belakang)\n", WIFI_SSID);
+
+  xTaskCreatePinnedToCore(aktuatorTask, "aktuator", 16384, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(dataTask,     "data",     16384, NULL, 1, NULL, 0);
+}
+
+const char* teksCloud() {
+  switch (cloudState) {
+    case CL_WIFI:   return "WIFI...  ";
+    case CL_AUTH:   return "LOGIN... ";
+    case CL_NOSESI: return "NO SESI  ";
+    case CL_KIRIM:  return "KIRIM OK ";
+    default:        return "CLOUD ERR";
+  }
+}
+
+void infoCloud() {
+  String sid = ambilSid();
+  Serial.printf(">> Cloud  : %s | WiFi %s | sesi %s | pemanas %s fan %s motor %s%s\n",
+                teksCloud(), WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "putus",
+                sid.length() ? sid.c_str() : "-",
+                aktHeater ? "ON" : "off", aktFan ? "ON" : "off", aktMotor ? "ON" : "off",
+                overheat ? " | OVERHEAT" : "");
+}
+
+
+// ============================================================
 //  BACA SEMUA SENSOR
 // ============================================================
 void bacaSemuaSensor() {
-  data.soilMV    = bacaMilivolt();
-  data.soilValid = kalibrasiValid();
-  if (data.soilValid) {
-    float p = (keringMV - data.soilMV) * 100.0f / (keringMV - basahMV);
-    data.soilPersen = constrain(p, 0.0f, 100.0f);
-  }
+  data.soilMV    = saringSoil(bacaMilivolt());
+  data.soilValid  = true;                    // kalibrasi tetap di kode
+  data.soilPersen = hitungKA(data.soilMV);   // kadar air (KA) %
 
   float totalT = 0, totalH = 0;
   data.jumlahOK = 0;
@@ -643,6 +1234,15 @@ void bacaSemuaSensor() {
 
   data.berat = (fabs(beratSaring) < 0.5f) ? 0.0f : beratSaring;
   data.rpm   = hitungRPM();
+
+  // Proteksi suhu berlebih (hysteresis: nyala >= 60 C, padam < 55 C)
+  float tmax = -100;
+  for (int i = 0; i < 3; i++) if (data.shtOK[i] && data.suhu[i] > tmax) tmax = data.suhu[i];
+  if (tmax >= SUHU_BAHAYA) overheat = true;
+  else if (tmax < SUHU_AMAN) overheat = false;
+
+  terapkanAktuator();
+  publishSnapshot();
 }
 
 
@@ -656,7 +1256,7 @@ void tampilkanSerial() {
     Serial.printf("Gabah     : %4d mV | %5.1f %%   | %s\n",
                   data.soilMV, data.soilPersen, statusGabah(data.soilPersen));
   } else {
-    Serial.printf("Gabah     : %4d mV | belum dikalibrasi (ketik sk lalu sb)\n", data.soilMV);
+    Serial.printf("Gabah     : %4d mV | belum dikalibrasi\n", data.soilMV);
   }
 
   for (int i = 0; i < 3; i++) {
@@ -681,6 +1281,7 @@ void tampilkanSerial() {
   }
 
   Serial.printf("Putaran   : %.1f RPM (total pulsa %lu)\n", data.rpm, (unsigned long)totalPulsa);
+  Serial.printf("Cloud     : %s\n", teksCloud());
 }
 
 
@@ -820,6 +1421,13 @@ void updateLCDPutaran() {
   // Indikator "hidup" di pojok kanan atas, berkedip tiap update
   kedip = !kedip;
   tft.fillCircle(306, 12, 5, kedip ? ILI9341_GREEN : C_HEADER);
+
+  // Status koneksi Firebase di header
+  CloudState cs = cloudState;
+  tft.setTextSize(1);
+  tft.setTextColor(cs == CL_KIRIM ? ILI9341_GREEN : (cs == CL_ERR ? ILI9341_RED : C_TEKS), C_HEADER);
+  tft.setCursor(222, 9);
+  tft.print(teksCloud());
 }
 
 void tampilkanLCD() {
@@ -1282,6 +1890,12 @@ void setup() {
   Serial.setTimeout(50);
   delay(1000);
 
+  // Relay dipastikan MATI sejak awal booting
+  int pinRelay[3] = { RELAY_HEATER, RELAY_FAN, RELAY_MOTOR };
+  for (int i = 0; i < 3; i++) {
+    if (pinRelay[i] >= 0) { pinMode(pinRelay[i], OUTPUT); tulisRelay(pinRelay[i], false); }
+  }
+
   // CS touch HIGH dulu supaya tidak mengganggu SPI saat LCD dimulai
   pinMode(TOUCH_CS, OUTPUT);
   digitalWrite(TOUCH_CS, HIGH);
@@ -1304,9 +1918,6 @@ void setup() {
   // Sensor gabah
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
-  prefsSoil.begin("soil", false);
-  keringMV = prefsSoil.getInt("kering", 0);
-  basahMV  = prefsSoil.getInt("basah", 0);
   infoGabah();
 
   // SHT31
@@ -1319,12 +1930,19 @@ void setup() {
   // Speed sensor
   setupSpeed();
 
+  // Katup tabung gabah
+  setupKatup();
+
+  // WiFi + Firebase (berjalan di task terpisah)
+  setupCloud();
+
   bantuan();
 }
 
 void loop() {
   bacaBerat();        // HX711 dibaca terus supaya filter berat tetap halus
   prosesSerial();
+  terapkanAktuator();   // relay ikut status sesi & perintah dashboard
 
   switch (mode) {
     case MODE_MENU:  loopMenu();  return;
